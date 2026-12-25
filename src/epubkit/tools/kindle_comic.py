@@ -70,23 +70,102 @@ def _visible_text(xhtml: str) -> str:
 def _page_picture(z, page_path, xhtml, names):
     """The one picture that IS this page: the `singlepage` image when marked,
     otherwise the largest picture the page shows."""
+    pics = _page_pictures(z, page_path, xhtml, names)
+    if len(pics) <= 1:
+        return pics[0] if pics else None
+    return max(pics, key=lambda p: z.getinfo(p).file_size)
+
+
+def _page_pictures(z, page_path, xhtml, names):
+    """Every picture this document shows, in reading order (no repeats).
+
+    One document is often a whole chapter of pages - The Bad Guys 1 holds ten
+    or more full-page pictures in each chapter file - so taking only the
+    biggest picture per document threw most of the book away (125 pages came
+    out as 12). A `singlepage` picture, when marked, is still the only page.
+    """
     here = posixpath.dirname(page_path)
     marked = re.search(r'<img\b[^>]*class="[^"]*singlepage[^"]*"[^>]*>', xhtml, re.I)
-    cands = []
     if marked:
         m = IMG_SRC.search(marked.group(0))
-        if m:
-            cands = [m.group(1)]
-    if not cands:
-        cands = IMG_SRC.findall(xhtml) + SVG_SRC.findall(xhtml)
-    best, best_size = None, -1
-    for ref in cands:
+        refs = [m.group(1)] if m else []
+    else:
+        body = xhtml.split("<body", 1)[-1]
+        refs = [m.group(1) or m.group(2) for m in re.finditer(
+            r'<img\b[^>]*?\bsrc="([^"]+)"|<image\b[^>]*?(?:xlink:)?href="([^"]+)"', body, re.I)]
+    out = []
+    for ref in refs:
         p = posixpath.normpath(posixpath.join(here, ref.split("#")[0]))
-        if p in names and PICTURE.search(p):
-            size = z.getinfo(p).file_size
-            if size > best_size:
-                best, best_size = p, size
-    return best
+        if p in names and PICTURE.search(p) and p not in out:
+            out.append(p)
+    return out
+
+
+BG_URL = re.compile(r"background(?:-image)?\s*:[^;}]*url\(\s*['\"]?([^'\")]+)", re.I)
+
+
+def _background_urls(z, names) -> dict:
+    """class name -> the picture its CSS rule paints as a background, with the
+    path resolved against the stylesheet it came from (case kept)."""
+    out = {}
+    for n in names:
+        if not n.lower().endswith(".css"):
+            continue
+        css = z.read(n).decode("utf-8", "ignore")
+        for sel, body in re.findall(r"([^{}]+)\{([^}]*)\}", css):
+            m = BG_URL.search(body)
+            if not m:
+                continue
+            pic = posixpath.normpath(posixpath.join(posixpath.dirname(n), m.group(1).strip()))
+            if pic not in names or not PICTURE.search(pic):
+                continue
+            for s in sel.split(","):
+                c = re.fullmatch(r"\s*(?:[a-z0-9]*)\.([\w-]+)\s*", s, re.I)
+                if c:
+                    out[c.group(1)] = pic
+    return out
+
+
+def _background_picture(page_path, xhtml, bg_urls, names):
+    """The picture a page shows as a CSS background, or None. An Adobe
+    fixed-layout comic turned into a flowing book (InvestiGators Case Files)
+    paints every page this way and puts the lettering on top as live text,
+    so there is no <img> to find and the words are not in the picture."""
+    body = xhtml.split("<body", 1)[-1]
+    here = posixpath.dirname(page_path)
+    for st in re.findall(r'style="([^"]*)"', body):
+        m = BG_URL.search(st)
+        if m:
+            p = posixpath.normpath(posixpath.join(here, m.group(1).strip()))
+            if p in names and PICTURE.search(p):
+                return p
+    for cl in re.findall(r'class="([^"]*)"', body):
+        for c in cl.split():
+            if c in bg_urls:
+                return bg_urls[c]
+    return None
+
+
+def _hidden_rule(decl: str) -> bool:
+    op = re.search(r"opacity\s*:\s*([\d.]+)", decl)
+    z = re.search(r"z-index\s*:\s*(-\d+)", decl)
+    return bool((op and float(op.group(1)) <= 0.3) or z or
+                re.search(r"visibility\s*:\s*hidden|display\s*:\s*none", decl))
+
+
+def _words_hidden(xhtml: str, rules: dict) -> bool:
+    """Is every bit of text on this page inside a box that is faded out or
+    put behind the picture? Publishers' fixed-layout comics carry the speech
+    balloons twice: lettered into the art, and as a hidden text layer for
+    search and read-aloud."""
+    body = xhtml.split("<body", 1)[-1]
+    body = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", body)
+    def drop(m):
+        hide = any(_hidden_rule(rules.get(c, "")) for c in m.group(1).split())
+        return " " if hide else m.group(0)
+    left = re.sub(r'<div\b[^>]*class="([^"]*)"[^>]*(?<!/)>(.*?)</div>', drop, body,
+                  flags=re.S | re.I)
+    return len(_visible_text("<body>" + left)) <= 20
 
 
 def _css_rules(css: str) -> dict:
@@ -145,6 +224,14 @@ def check(path) -> dict:
                       lost its rendition:layout flag; put it back (repair_flag)
       picture-pages - one picture per page, not fixed-layout, but laid out in
                       the flow; it reads, if not always centred
+      background-pages - every page is a picture painted as a CSS background
+                      with the lettering as live text on top (an Adobe
+                      fixed-layout comic turned into a flowing book). Readers
+                      that skip CSS backgrounds show only the words. When
+                      that text is a hidden layer (faded right out or put
+                      behind the picture) the lettering is in the art, and
+                      rebuild() makes one page per background picture;
+                      otherwise it refuses rather than drop the words.
       fixed-layout  - already a proper picture book
       prose         - an ordinary book
     """
@@ -170,11 +257,15 @@ def check(path) -> dict:
             rules = _css_rules(css)
             pics = []
             out["pinned_pages"] = 0
+            out["background_pages"] = 0
+            bg_urls = _background_urls(z, names)
             for p in spine:
                 x = z.read(p).decode("utf-8", "ignore")
                 for sheet in re.findall(r"<style\b[^>]*>(.*?)</style>", x, re.S | re.I):
                     rules.update(_css_rules(sheet))
                 pic = _page_picture(z, p, x, names)
+                if not pic and _background_picture(p, x, bg_urls, names):
+                    out["background_pages"] += 1
                 if re.search(r'<meta[^>]*name="viewport"[^>]*width\s*=\s*\d+', x, re.I):
                     viewport_pages += 1
                 if AMAZON.search(x):
@@ -187,7 +278,9 @@ def check(path) -> dict:
             if AMAZON.search(css) or AMAZON.search(opf):
                 out["amazon_pages"] = max(out["amazon_pages"], 1)
             share = out["picture_pages"] / max(1, len(spine))
-            if len(spine) >= 8 and share >= 0.8:
+            if len(spine) >= 8 and out["background_pages"] >= 0.8 * len(spine):
+                out["kind"] = "background-pages"
+            elif len(spine) >= 8 and share >= 0.8:
                 pinned = out["pinned_pages"] / max(1, out["picture_pages"])
                 if viewport_pages >= 0.8 * len(spine):
                     # built as a fixed-layout book (every page declares its
@@ -271,17 +364,57 @@ def rebuild(src, out_path, panel=None, quality=80) -> dict:
         opf = z.read(opf_name).decode("utf-8", "ignore")
         order, seen = [], set()
         skipped = []
-        for p in _spine(z, opf_name, opf):
-            if p not in names:
-                continue
+        per_doc = []
+        bg_urls = _background_urls(z, names)
+        bg_pages = 0
+        spine = [p for p in _spine(z, opf_name, opf) if p in names]
+        for p in spine:
             x = z.read(p).decode("utf-8", "ignore")
-            pic = _page_picture(z, p, x, names)
-            if not pic:
+            found = _page_pictures(z, p, x, names)
+            if not found:
+                if _background_picture(p, x, bg_urls, names):
+                    bg_pages += 1
                 skipped.append(posixpath.basename(p))   # a generated contents page, say
                 continue
-            if pic not in seen:
-                seen.add(pic)
-                order.append(pic)
+            per_doc.append(found)
+        if len(spine) >= 8 and bg_pages >= 0.8 * len(spine):
+            # InvestiGators Case Files: every page's art is a CSS background
+            rules = _css_rules(" ".join(z.read(n).decode("utf-8", "ignore")
+                                        for n in names if n.lower().endswith(".css")))
+            per_doc, skipped, shown = [], [], 0
+            for p in spine:
+                x = z.read(p).decode("utf-8", "ignore")
+                pic = _background_picture(p, x, bg_urls, names) or _page_picture(z, p, x, names)
+                if not pic:
+                    skipped.append(posixpath.basename(p))
+                    continue
+                if not _words_hidden(x, rules):
+                    shown += 1
+                per_doc.append([pic])
+            if shown > 0.1 * len(per_doc):
+                raise ValueError("its pages are pictures painted as CSS backgrounds with "
+                                 "words shown as live text on top (%d pages); taking the "
+                                 "pictures alone would drop those words" % shown)
+        # every full-size picture of every document is a page; small ones (a
+        # chapter ornament, a logo) are not. "Full size" is judged against the
+        # book's own pages: the biggest picture of each document, middle one.
+        area = {}
+        for found in per_doc:
+            for pic in found:
+                try:
+                    w, h = Image.open(io.BytesIO(z.read(pic))).size
+                except Exception:                  # noqa: BLE001
+                    w = h = 0
+                area[pic] = w * h
+        tops = sorted(max(area[q] for q in found) for found in per_doc)
+        floor = tops[len(tops) // 2] * 0.25 if tops else 0
+        for found in per_doc:
+            big = [q for q in found if area[q] >= floor] or \
+                [max(found, key=lambda q: area[q])]
+            for pic in big:
+                if pic not in seen:
+                    seen.add(pic)
+                    order.append(pic)
         raw = [z.read(p) for p in order]
         md = _metadata(opf)
 

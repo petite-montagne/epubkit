@@ -116,3 +116,86 @@ def test_a_lost_fixed_layout_flag_is_found_and_put_back(tmp_path):
             if not n.endswith(".opf"):
                 assert z.read(n) == data
     assert K.repair_flag(str(stripped)) is False        # nothing more to do
+
+
+CHAPTER_PAGE = ('<html xmlns="http://www.w3.org/1999/xhtml"><head></head><body><div>'
+                '{imgs}</div></body></html>')
+
+
+def chapter_book(path, chapters=3, per=10):
+    """The Bad Guys 1 shape: every chapter file holds ten-odd full-page pictures
+    plus a small ornament."""
+    items, refs = [], []
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip")
+        z.writestr("META-INF/container.xml", CONTAINER)
+        k = 0
+        for c in range(chapters):
+            imgs = ['<p><img src="orn.png"/></p>']
+            for _ in range(per):
+                imgs.append('<p><img src="i%d.jpg"/></p>' % k)
+                b = io.BytesIO()
+                Image.new("RGB", (60, 90), ((k * 37) % 255, (k * 91) % 255, (k * 13) % 255)).save(b, "JPEG")
+                z.writestr("OEBPS/i%d.jpg" % k, b.getvalue())
+                items.append('<item id="i%d" href="i%d.jpg" media-type="image/jpeg"/>' % (k, k))
+                k += 1
+            z.writestr("OEBPS/c%d.xhtml" % c, CHAPTER_PAGE.format(imgs="".join(imgs)))
+            items.append('<item id="c%d" href="c%d.xhtml" media-type="application/xhtml+xml"/>' % (c, c))
+            refs.append('<itemref idref="c%d"/>' % c)
+        b = io.BytesIO()
+        Image.new("RGB", (8, 8), (0, 0, 0)).save(b, "PNG")
+        z.writestr("OEBPS/orn.png", b.getvalue())
+        z.writestr("OEBPS/content.opf", OPF.format(items="".join(items), refs="".join(refs)))
+    return path
+
+
+def test_rebuild_keeps_every_page_of_a_chapter_file(tmp_path):
+    """The Bad Guys 1 came out as 12 pages out of 125: one picture per chapter."""
+    out = tmp_path / "bg.kepub.epub"
+    r = K.rebuild(str(chapter_book(tmp_path / "bg.epub")), str(out))
+    assert r["pages"] == 30                     # all of them, and not the ornament
+
+
+BG_CSS = "".join(".pg%d {background-image: url(../Images/i%d.jpg); width:1461px; height:2191px}\n"
+                 % (i, i) for i in range(10)) + ".hid {position:absolute; opacity:0.1; z-index:-10}\n"
+BG_PAGE = ('<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+           '<link rel="stylesheet" href="../Styles/s.css"/></head><body>'
+           '<div class="pg{n}"/><div class="{cls}"><p>Mango: these flour footprints lead this way!</p></div>'
+           '</body></html>')
+
+
+def bg_book(path, cls):
+    items, refs = [], []
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip")
+        z.writestr("META-INF/container.xml", CONTAINER)
+        z.writestr("OEBPS/Styles/s.css", BG_CSS)
+        for i in range(10):
+            z.writestr("OEBPS/Text/p%d.xhtml" % i, BG_PAGE.format(n=i, cls=cls))
+            z.writestr("OEBPS/Images/i%d.jpg" % i, jpeg(20 + i * 20))
+            items.append('<item id="p%d" href="Text/p%d.xhtml" media-type="application/xhtml+xml"/>'
+                         % (i, i))
+            refs.append('<itemref idref="p%d"/>' % i)
+        z.writestr("OEBPS/content.opf", OPF.format(items="".join(items), refs="".join(refs)))
+    return path
+
+
+def test_background_pages_with_hidden_words_become_picture_pages(tmp_path):
+    """InvestiGators Case Files: page art (lettering included) as CSS
+    backgrounds, the balloons again as faded-out text behind it. The
+    October conversion found no <img> and kept only the text."""
+    src = bg_book(tmp_path / "cf.epub", "hid")
+    r = K.check(src)
+    assert r["kind"] == "background-pages" and r["background_pages"] == 10
+    out = tmp_path / "cf.kepub.epub"
+    assert K.rebuild(str(src), str(out))["pages"] == 10
+    assert K.check(out)["kind"] == "fixed-layout"
+
+
+def test_background_pages_with_visible_words_are_not_rebuilt(tmp_path):
+    """If the words show on top of the art, the art alone is not the page."""
+    import pytest
+    src = bg_book(tmp_path / "cf.epub", "say")
+    assert K.check(src)["kind"] == "background-pages"
+    with pytest.raises(ValueError):
+        K.rebuild(str(src), str(tmp_path / "cf.kepub.epub"))
